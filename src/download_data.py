@@ -15,8 +15,7 @@ y = heart.data.targets
 df = pd.concat([X, y], axis=1)
 
 # Step 5: Save original dataset
-df.to_csv("data/heart_raw.csv", index=False)
-
+df.to_csv("Data/heart_raw.csv", index=False)
 print("Original dataset downloaded!")
 print(df.head())
 print("Dataset shape:", df.shape)
