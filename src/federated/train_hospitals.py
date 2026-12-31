@@ -1,108 +1,367 @@
-import sys
-from pathlib import Path
 
-import joblib
+import os
 import pandas as pd
+import numpy as np
 import torch
 import torch.nn as nn
+import joblib
+
+from pathlib import Path
+from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score
+)
+
+# =====================================
+# 1. PROJECT PATHS
+# =====================================
 
 BASE_DIR = Path(__file__).resolve().parents[2]
-if str(BASE_DIR) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR))
-
-from src.model import Model, evaluate
 
 DATA_DIR = BASE_DIR / "Data"
 OUTPUT_DIR = BASE_DIR / "outputs"
+
 MODEL_DIR = OUTPUT_DIR / "local_models"
 RESULT_DIR = OUTPUT_DIR / "local_results"
 
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
-SEED = 45
-EPOCHS = 200
-LR = 1e-3
-WEIGHT_DECAY = 1e-4
-
 device = torch.device("cpu")
 
-# Load the shared unseen test set (61 rows) used by Centralized & Flower FL
-test_df = pd.read_csv(DATA_DIR / "test.csv")
-X_test_df = test_df.drop(columns=["target"])
-y_test_t = torch.tensor(test_df["target"].values, dtype=torch.float32).unsqueeze(1).to(device)
+# =====================================
+# 2. MLP NEURAL NETWORK
+# =====================================
 
-criterion = nn.BCEWithLogitsLoss()
+class HeartDiseaseModel(nn.Module):
+
+    def __init__(self, input_size):
+
+        super().__init__()
+
+        self.network = nn.Sequential(
+
+            nn.Linear(input_size, 64),
+            nn.ReLU(),
+
+            nn.Linear(64, 32),
+            nn.ReLU(),
+
+            nn.Linear(32, 1)
+
+        )
+
+    def forward(self, x):
+
+        return self.network(x)
+
+
+# =====================================
+# 3. LOAD HOSPITAL DATASETS
+# =====================================
+
+hospital_data = {}
+
+for hospital in range(1, 4):
+
+    file_path = DATA_DIR / f"hospital_{hospital}.csv"
+
+    print(f"\nLoading Hospital {hospital} dataset...")
+
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Dataset not found: {file_path}"
+        )
+
+    data = pd.read_csv(file_path)
+
+    print("Dataset shape:", data.shape)
+
+    hospital_data[hospital] = data
+
+
+# =====================================
+# 4. IDENTIFY TARGET COLUMN
+# =====================================
+
+possible_targets = [
+    "num",
+    "target",
+    "condition",
+    "HeartDisease",
+    "heart_disease"
+]
+
+columns = hospital_data[1].columns.tolist()
+
+target_column = next(
+    (col for col in possible_targets if col in columns),
+    None
+)
+
+if target_column is None:
+
+    raise ValueError(
+        "Target column not found. "
+        "Check the CSV column names."
+    )
+
+print("\nTarget column:", target_column)
+
+
+# =====================================
+# 5. PREPARE DATA
+# =====================================
+
+hospital_splits = {}
+
+for hospital, data in hospital_data.items():
+
+    if target_column not in data.columns:
+        raise ValueError(
+            f"Target column missing in Hospital {hospital}"
+        )
+
+    X = data.drop(columns=[target_column]).copy()
+
+    # Convert categorical text columns if present
+    X = pd.get_dummies(X, dtype=int)
+
+    X = X.replace([np.inf, -np.inf], np.nan)
+    X = X.fillna(X.median())
+
+    raw_y = data[target_column]
+
+    # Heart disease: num > 0 means disease
+    if target_column == "num":
+        y = (raw_y > 0).astype(int)
+    else:
+        y = raw_y.astype(int)
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.2,
+        random_state=42,
+        stratify=y
+    )
+
+    hospital_splits[hospital] = {
+        "X_train": X_train,
+        "X_test": X_test,
+        "y_train": y_train,
+        "y_test": y_test
+    }
+
+
+# =====================================
+# 6. COMMON FEATURE SCALING
+# =====================================
+
+# Common feature order for all hospitals
+feature_columns = list(
+    hospital_splits[1]["X_train"].columns
+)
+
+for hospital in range(1, 4):
+
+    split = hospital_splits[hospital]
+
+    # Align columns across hospitals
+    split["X_train"] = split["X_train"].reindex(
+        columns=feature_columns,
+        fill_value=0
+    )
+
+    split["X_test"] = split["X_test"].reindex(
+        columns=feature_columns,
+        fill_value=0
+    )
+
+# Fit one common scaler on the combined training data.
+# This is a simulated project preprocessing step.
+combined_training_data = pd.concat(
+    [
+        hospital_splits[h]["X_train"]
+        for h in range(1, 4)
+    ],
+    ignore_index=True
+)
+
+scaler = StandardScaler()
+scaler.fit(combined_training_data)
+
+joblib.dump(
+    scaler,
+    OUTPUT_DIR / "shared_scaler.pkl"
+)
+
+print("\nCommon feature scaling completed.")
+
+
+# =====================================
+# 7. TRAIN THREE HOSPITAL MODELS
+# =====================================
+
 hospital_results = []
 
 for hospital in range(1, 4):
+
     print("\n" + "=" * 40)
-    print(f"TRAINING HOSPITAL {hospital} (LOCAL ONLY)")
+    print(f"TRAINING HOSPITAL {hospital}")
     print("=" * 40)
 
-    h_df = pd.read_csv(DATA_DIR / f"hospital_{hospital}.csv")
-    X_train_df = h_df.drop(columns=["target"])
-    y_train_t = torch.tensor(h_df["target"].values, dtype=torch.float32).unsqueeze(1).to(device)
+    split = hospital_splits[hospital]
 
-    # Strict local-only scaling (fit only on this hospital's own rows)
-    scaler = StandardScaler()
-    X_train_t = torch.tensor(scaler.fit_transform(X_train_df), dtype=torch.float32).to(device)
-    X_test_t = torch.tensor(scaler.transform(X_test_df), dtype=torch.float32).to(device)
+    X_train = scaler.transform(split["X_train"])
+    X_test = scaler.transform(split["X_test"])
 
-    # Independent, reproducible model matching src/model.py
-    torch.manual_seed(SEED)
-    model = Model(in_features=X_train_t.shape[1]).to(device)
-    optimizer = torch.optim.Adam(
-        model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY
+    y_train = split["y_train"].to_numpy()
+    y_test = split["y_test"].to_numpy()
+
+    X_train = torch.tensor(
+        X_train, dtype=torch.float32
     )
 
-    model.train()
-    for epoch in range(EPOCHS):
+    X_test = torch.tensor(
+        X_test, dtype=torch.float32
+    )
+
+    y_train = torch.tensor(
+        y_train.reshape(-1, 1),
+        dtype=torch.float32
+    )
+
+    # Create independent model
+    model = HeartDiseaseModel(
+        input_size=X_train.shape[1]
+    ).to(device)
+
+    criterion = nn.BCEWithLogitsLoss()
+
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=0.001
+    )
+
+    # =================================
+    # 8. MODEL TRAINING
+    # =================================
+
+    epochs = 50
+
+    for epoch in range(epochs):
+
+        model.train()
+
         optimizer.zero_grad()
-        loss = criterion(model(X_train_t), y_train_t)
+
+        outputs = model(X_train)
+
+        loss = criterion(outputs, y_train)
+
         loss.backward()
+
         optimizer.step()
 
-        if (epoch + 1) % 50 == 0:
-            print(f"Epoch [{epoch + 1}/{EPOCHS}] Loss: {loss.item():.4f}")
+        if (epoch + 1) % 10 == 0:
 
-    train_metrics = evaluate(model, X_train_t, y_train_t, criterion)
-    test_metrics = evaluate(model, X_test_t, y_test_t, criterion)
+            print(
+                f"Epoch [{epoch + 1}/{epochs}] "
+                f"Loss: {loss.item():.4f}"
+            )
 
-    # Save compatible .pt model + its matching local scaler
-    torch.save(model.state_dict(), MODEL_DIR / f"hospital_{hospital}.pt")
-    joblib.dump(scaler, MODEL_DIR / f"hospital_{hospital}_scaler.pkl")
+    # =================================
+    # 9. MODEL EVALUATION
+    # =================================
 
-    print(
-        f"\nHospital {hospital} ({len(h_df)} rows) | "
-        f"Train Loss: {train_metrics['loss']:.4f}, Acc: {train_metrics['accuracy']:.4f} | "
-        f"Test Loss: {test_metrics['loss']:.4f}, Acc: {test_metrics['accuracy']:.4f}, "
-        f"F1: {test_metrics['f1']:.4f}, AUC: {test_metrics['roc_auc']:.4f}"
+    model.eval()
+
+    with torch.no_grad():
+
+        predictions = model(X_test)
+
+        probabilities = torch.sigmoid(predictions)
+
+        predicted_labels = (
+            probabilities >= 0.5
+        ).int().numpy().flatten()
+
+    actual_labels = y_test.flatten()
+
+    accuracy = accuracy_score(
+        actual_labels,
+        predicted_labels
     )
 
-    hospital_results.append(
-        {
-            "Hospital": f"Hospital {hospital}",
-            "Train Rows": len(h_df),
-            "Train Loss": train_metrics["loss"],
-            "Train Acc": train_metrics["accuracy"],
-            "Test Loss": test_metrics["loss"],
-            "Accuracy": test_metrics["accuracy"],
-            "Precision": test_metrics["precision"],
-            "Recall": test_metrics["recall"],
-            "F1 Score": test_metrics["f1"],
-            "ROC-AUC": test_metrics["roc_auc"],
-        }
+    precision = precision_score(
+        actual_labels,
+        predicted_labels,
+        zero_division=0
     )
+
+    recall = recall_score(
+        actual_labels,
+        predicted_labels,
+        zero_division=0
+    )
+
+    f1 = f1_score(
+        actual_labels,
+        predicted_labels,
+        zero_division=0
+    )
+
+    # =================================
+    # 10. SAVE MODEL
+    # =================================
+
+    model_path = MODEL_DIR / f"hospital_{hospital}.pth"
+
+    torch.save(
+        model.state_dict(),
+        model_path
+    )
+
+    print("\nHospital", hospital, "Results:")
+
+    print("Accuracy :", round(accuracy, 4))
+    print("Precision:", round(precision, 4))
+    print("Recall   :", round(recall, 4))
+    print("F1 Score :", round(f1, 4))
+
+    hospital_results.append({
+
+        "Hospital": f"Hospital {hospital}",
+        "Accuracy": accuracy,
+        "Precision": precision,
+        "Recall": recall,
+        "F1 Score": f1
+
+    })
+
+
+# =====================================
+# 11. SAVE ALL RESULTS
+# =====================================
 
 results = pd.DataFrame(hospital_results)
-results.to_csv(RESULT_DIR / "hospital_results.csv", index=False)
+
+results.to_csv(
+    RESULT_DIR / "hospital_results.csv",
+    index=False
+)
 
 print("\n" + "=" * 45)
 print("ALL THREE HOSPITALS TRAINED SUCCESSFULLY!")
 print("=" * 45)
-print("\nFinal Performance Results (shared Data/test.csv, 61 rows):")
+
+print("\nFinal Performance Results:")
 print(results.to_string(index=False))
+
 print("\nModels saved in:", MODEL_DIR)
 print("Results saved in:", RESULT_DIR)
